@@ -1,0 +1,830 @@
+import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import {
+  Home, Users, Target, CheckSquare, Calendar, MessageSquare, MapPin, List, TrendingUp, Handshake, ChevronRight, Menu, X, Clock, Zap, BrainCircuit
+} from 'lucide-react';
+import { initializeApp } from 'firebase/app';
+import { 
+  getAuth, signInAnonymously, signInWithCustomToken, onAuthStateChanged 
+} from 'firebase/auth';
+import { 
+  getFirestore, doc, setDoc, onSnapshot, updateDoc 
+} from 'firebase/firestore';
+
+// --- Global Variable Initialization (Mandatory) ---
+const appId = typeof __app_id !== 'undefined' ? __app_id : 'default-app-id';
+const firebaseConfig = typeof __firebase_config !== 'undefined' ? JSON.parse(__firebase_config) : null;
+const initialAuthToken = typeof __initial_auth_token !== 'undefined' ? __initial_auth_token : null;
+const API_KEY = ""; // Use empty string for Canvas runtime environment
+const GEMINI_API_URL = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-preview-09-2025:generateContent?key=${API_KEY}`;
+
+
+// --- Gemini API Utility Functions ---
+
+// Exponential backoff retry logic for API calls
+const exponentialBackoffFetch = async (url, options, maxRetries = 5) => {
+    let delay = 1000;
+    for (let i = 0; i < maxRetries; i++) {
+        try {
+            const response = await fetch(url, options);
+            if (!response.ok) {
+                // If response is not 429 (Rate Limit), throw error immediately
+                if (response.status !== 429) {
+                    throw new Error(`API call failed with status ${response.status}: ${await response.text()}`);
+                }
+                // If 429, retry with backoff
+                throw new Error("Rate limit exceeded (429)");
+            }
+            return response;
+        } catch (error) {
+            if (i < maxRetries - 1) {
+                await new Promise(resolve => setTimeout(resolve, delay));
+                delay *= 2; // Double the delay
+            } else {
+                throw error; // Re-throw the error after max retries
+            }
+        }
+    }
+};
+
+const callGeminiIDSPlanner = async (issueText, owner) => {
+    const systemPrompt = `You are an expert Family Operating System (EOS) consultant. Your task is to take a family issue and translate it into a structured, actionable, 3-step 'Solve' plan. Each step must be a concise, measurable action item ready for a To-Do list, assigned to the user or 'Family'. The output MUST be a JSON array matching the schema.`;
+    
+    const userQuery = `The family issue is: "${issueText}". The owner is "${owner}". Generate 3 concrete, specific action items (To-Dos) that will help solve this issue. Assign the owner to each action item.`;
+
+    const payload = {
+        contents: [{ parts: [{ text: userQuery }] }],
+        systemInstruction: { parts: [{ text: systemPrompt }] },
+        generationConfig: {
+            responseMimeType: "application/json",
+            responseSchema: {
+                type: "ARRAY",
+                items: {
+                    type: "OBJECT",
+                    properties: {
+                        task: { type: "STRING", description: "The concise action item to be completed." },
+                        owner: { type: "STRING", description: "The family member responsible (e.g., 'Adult 1 (Chris)', 'Family')." },
+                    },
+                    required: ["task", "owner"]
+                }
+            }
+        }
+    };
+
+    const options = {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(payload)
+    };
+
+    try {
+        const response = await exponentialBackoffFetch(GEMINI_API_URL, options);
+        const result = await response.json();
+        
+        const jsonText = result.candidates?.[0]?.content?.parts?.[0]?.text;
+        if (!jsonText) {
+            throw new Error("Gemini API response format was invalid or empty.");
+        }
+        return JSON.parse(jsonText);
+    } catch (error) {
+        console.error("Gemini API Error in callGeminiIDSPlanner:", error);
+        throw new Error(`Failed to generate action plan: ${error.message}`);
+    }
+};
+
+
+// --- Initial Data ---
+const initialFamilyData = {
+    // --- VISION (V/TO) ---
+    vision: {
+        coreValues: ["Kindness", "Honesty", "Growth"],
+        coreFocus: "A home where everyone feels safe, supported, and challenged to grow.",
+        tenYearTarget: "Debt-free, thriving, and traveling the world together."
+    },
+    // --- PEOPLE (Accountability Chart) ---
+    roles: [
+        { id: 'r-1', title: 'Integrator (Home Manager)', owner: 'Adult 1 (Chris)', accountable: ['Budget', 'Maintenance'], color: 'bg-red-500' },
+        { id: 'r-2', title: 'Visionary (Chief Fun Officer)', owner: 'Adult 2 (Pat)', accountable: ['Vacation Planning', 'Social Calendar'], color: 'bg-blue-500' },
+        { id: 'r-3', title: 'Sanitation & Order', owner: 'Child A (Alex)', accountable: ['Room Cleanliness', 'Pet Care'], color: 'bg-green-500' },
+        { id: 'r-4', title: 'Scholastic & Growth', owner: 'Child B (Sam)', accountable: ['Homework Completion', 'Reading Time'], color: 'bg-yellow-500' },
+    ],
+    // --- DATA (Scorecard) ---
+    scorecard: [
+        { id: 's-1', metric: 'Chore Completion Rate', owner: 'Family', target: 90, actual: 85, unit: '%' },
+        { id: 's-2', metric: 'Daily Reading Time', owner: 'Child B (Sam)', target: 30, actual: 35, unit: 'mins' },
+        { id: 's-3', metric: 'Weekly Budget Variance', owner: 'Adult 1 (Chris)', target: 0, actual: 20, unit: '$' },
+        { id: 's-4', metric: 'Screen Time Goal Met', owner: 'Family', target: 80, actual: 75, unit: '%' },
+    ],
+    // --- TRACTION (Rocks/Quarterly Goals) ---
+    goals: [
+        { id: 'g-1', goal: 'Plan and book Summer 2026 trip', owner: 'Adult 2 (Pat)', status: 'On Track' },
+        { id: 'g-2', goal: 'Complete garage organization project', owner: 'Adult 1 (Chris)', status: 'Off Track' },
+        { id: 'g-3', goal: 'Read 3 non-school books', owner: 'Child A (Alex)', status: 'Done' },
+    ],
+    // --- ISSUES (IDS) ---
+    issues: [
+        { id: 'i-1', issue: 'Morning routine is too chaotic.', owner: 'Family', priority: 'High', status: 'To Solve' },
+        { id: 'i-2', issue: 'Need to review Child A’s allowance budget.', owner: 'Adult 1 (Chris)', priority: 'Medium', status: 'To Solve' },
+        { id: 'i-3', issue: 'What should our next family movie night theme be?', owner: 'Adult 2 (Pat)', priority: 'Low', status: 'To Solve' },
+    ],
+    // --- TO-DOs (Action Items from L10) ---
+    todos: [
+        { id: 't-1', task: 'Buy new laundry hamper for Alex.', owner: 'Adult 1 (Chris)', done: false, generatedFrom: 'i-1' },
+        { id: 't-2', task: 'Schedule family meeting for IDSing morning chaos.', owner: 'Adult 2 (Pat)', done: false, generatedFrom: 'i-1' },
+    ],
+    // --- MOCK CHAT HISTORY (Non-realtime, illustrative) ---
+    chatHistory: [
+      { user: 'Alex', message: 'Anyone seen my backpack?', time: '9:00 AM' },
+      { user: 'Chris', message: 'I think it\'s by the mudroom door.', time: '9:01 AM' },
+      { user: 'Sam', message: 'I need a ride to soccer practice early today!', time: '1:30 PM' },
+    ]
+};
+
+
+// Utility component for rounded cards
+const Card = ({ children, className = '', title, icon: Icon, color = 'text-indigo-600' }) => (
+    <div className={`p-4 bg-white rounded-xl shadow-lg border border-gray-100 ${className}`}>
+        {title && (
+            <div className={`flex items-center mb-3 ${color}`}>
+                {Icon && <Icon className="w-5 h-5 mr-2" />}
+                <h3 className="font-semibold text-lg">{title}</h3>
+            </div>
+        )}
+        {children}
+    </div>
+);
+
+// --- EOS COMPONENTS ---
+
+// 1. Vision & Goals Component
+const VisionAndGoals = ({ data }) => (
+    <div className="space-y-6">
+        <Card title="Family Vision (V/TO)" icon={Target}>
+            <p className="text-sm text-gray-700 font-semibold mb-2">Core Focus:</p>
+            <p className="text-sm text-gray-600 italic">"{data.vision.coreFocus}"</p>
+            <div className="mt-4">
+                <p className="text-sm text-gray-700 font-semibold mb-1">Core Values:</p>
+                <div className="flex flex-wrap gap-2">
+                    {data.vision.coreValues.map((v, i) => (
+                        <span key={i} className="px-3 py-1 text-xs font-medium text-indigo-800 bg-indigo-100 rounded-full">{v}</span>
+                    ))}
+                </div>
+            </div>
+            <p className="text-sm text-gray-700 font-semibold mt-4">10-Year Target: <span className="text-indigo-600 font-normal">{data.vision.tenYearTarget}</span></p>
+        </Card>
+
+        <Card title="Quarterly Goals (Rocks)" icon={List} color="text-teal-600">
+            <ul className="space-y-3">
+                {data.goals.map(g => (
+                    <li key={g.id} className="flex justify-between items-center text-sm">
+                        <span className="truncate pr-2">{g.goal}</span>
+                        <span className={`px-2 py-0.5 text-xs font-semibold rounded-full ${g.status === 'Done' ? 'bg-green-100 text-green-800' : g.status === 'On Track' ? 'bg-teal-100 text-teal-800' : 'bg-red-100 text-red-800'}`}>
+                            {g.status}
+                        </span>
+                    </li>
+                ))}
+            </ul>
+        </Card>
+    </div>
+);
+
+// 2. Family Roles (Accountability Chart) Component
+const FamilyRoles = ({ data }) => (
+    <Card title="Family Roles & Accountability" icon={Users} className="mb-6" color="text-amber-600">
+        <div className="space-y-3">
+            {data.roles.map(r => (
+                <div key={r.id} className={`p-3 rounded-lg shadow-sm border ${r.color.replace('bg-', 'border-')}`}>
+                    <p className="font-bold text-gray-900 flex items-center">
+                        <span className={`w-2 h-2 rounded-full ${r.color} mr-2`}></span>
+                        {r.title}
+                    </p>
+                    <p className="text-xs text-gray-500 mt-1">Owner: <span className="font-medium text-gray-700">{r.owner}</span></p>
+                    <p className="text-xs text-gray-500 mt-1">Accountable: {r.accountable.join(', ')}</p>
+                </div>
+            ))}
+        </div>
+        <p className="text-xs text-gray-400 mt-4">EOS Principle: Right People, Right Seats. Clarifies who owns what.</p>
+    </Card>
+);
+
+// 3. Scorecard Component
+const Scorecard = ({ data }) => (
+    <Card title="Family Scorecard (Data)" icon={TrendingUp} color="text-purple-600">
+        <div className="space-y-3">
+            {data.scorecard.map(s => {
+                const isGood = (s.unit === '%' && s.actual >= s.target) || (s.unit === '$' && s.actual >= s.target) || (s.unit === '/10' && s.actual >= s.target);
+                return (
+                    <div key={s.id} className="flex justify-between items-center text-sm pb-2 border-b">
+                        <div className="flex-1">
+                            <p className="font-medium text-gray-700">{s.metric}</p>
+                            <p className="text-xs text-gray-400">Owner: {s.owner}</p>
+                        </div>
+                        <div className="text-right">
+                            <p className={`font-bold ${isGood ? 'text-green-600' : 'text-red-600'}`}>
+                                {s.unit === '$' ? '$' : ''}{s.actual}
+                                {s.unit !== '$' ? s.unit : ''}
+                            </p>
+                            <p className="text-xs text-gray-500">Target: {s.target}{s.unit}</p>
+                        </div>
+                    </div>
+                );
+            })}
+        </div>
+    </Card>
+);
+
+// 4. Issues List Component
+const IssuesList = ({ data, handleUpdateIssue, handleGenerateIDS }) => {
+    const allIssues = data.issues.filter(i => i.status === 'To Solve');
+
+    return (
+        <Card title="Issues List (IDS)" icon={Zap} color="text-red-600">
+            <div className="space-y-3">
+                <p className="text-xs text-red-500 font-semibold mb-2">Top Issues (For IDS in L10 Meeting)</p>
+                {allIssues.map((i, index) => (
+                    <div key={i.id} className="p-3 bg-red-50 rounded-lg border border-red-100">
+                        <p className="font-semibold text-sm text-red-800 flex items-center">
+                            {index + 1}. {i.issue}
+                        </p>
+                        <p className="text-xs text-gray-600 mt-1">
+                            Priority: <span className={`font-bold ${i.priority === 'High' ? 'text-red-600' : 'text-yellow-600'}`}>{i.priority}</span>
+                            <span className="mx-2">|</span>
+                            Owner: {i.owner}
+                        </p>
+                        <div className="flex flex-wrap gap-2 mt-2">
+                             <button 
+                                onClick={() => handleGenerateIDS(i)}
+                                className="flex items-center text-xs font-medium text-purple-600 hover:text-purple-800 transition duration-150 bg-purple-100 hover:bg-purple-200 py-1 px-2 rounded-full"
+                            >
+                                <BrainCircuit className="w-3 h-3 mr-1" />
+                                ✨ Generate Action Plan (IDS)
+                            </button>
+                            <button 
+                                onClick={() => handleUpdateIssue(i.id, 'Solved')}
+                                className="flex items-center text-xs font-medium text-indigo-600 hover:text-indigo-800 transition duration-150 bg-indigo-100 hover:bg-indigo-200 py-1 px-2 rounded-full"
+                            >
+                                Mark as Solved
+                            </button>
+                        </div>
+                    </div>
+                ))}
+            </div>
+            <p className="text-xs text-gray-400 mt-4">EOS Principle: Identify, Discuss, Solve (IDS). Don't just talk about it, fix it!</p>
+        </Card>
+    );
+};
+
+// 5. To-Do List Component
+const ToDoList = ({ data, handleUpdateTodo }) => (
+    <Card title="To-Do List (Action Items)" icon={CheckSquare} color="text-indigo-600" className="mt-6">
+        <div className="space-y-3">
+            {data.todos.map(t => (
+                <div key={t.id} className={`flex items-start p-3 rounded-lg transition duration-150 ${t.done ? 'bg-green-50' : 'bg-gray-50'}`}>
+                    <input
+                        type="checkbox"
+                        checked={t.done}
+                        onChange={() => handleUpdateTodo(t.id, !t.done)}
+                        className="w-5 h-5 mt-1 mr-3 text-indigo-600 border-gray-300 rounded focus:ring-indigo-500"
+                    />
+                    <div className="flex-1">
+                        <p className={`text-sm font-medium ${t.done ? 'line-through text-gray-500' : 'text-gray-800'}`}>{t.task}</p>
+                        <p className="text-xs text-gray-400 mt-0.5">Owner: {t.owner} | Due: {t.due}</p>
+                    </div>
+                </div>
+            ))}
+        </div>
+    </Card>
+);
+
+// --- LEVEL 10 MEETING TAB ---
+const L10Meeting = ({ data }) => {
+    // Family-friendly L10 Agenda based on 90-minute structure (adapted from search results)
+    const agenda = [
+        { time: '5 min', title: 'Segue (Family Good News)', icon: Handshake, description: 'Share one piece of personal good news and one piece of family good news from the last week.' },
+        { time: '5 min', title: 'Scorecard Review (Data)', icon: TrendingUp, description: 'Review the key metrics. Are we On Track (OT) or Off Track (OFT)? OFT items move to the Issues List.' },
+        { time: '5 min', title: 'Quarterly Goal Review (Rocks)', icon: Target, description: 'Review progress on 90-day goals. OT/OFT. OFT goals move to the Issues List.' },
+        { time: '5 min', title: 'Family News & Wins (Headlines)', icon: MessageSquare, description: 'Share any critical news (e.g., school event changes, unexpected wins, significant updates).' },
+        { time: '5 min', title: 'To-Do List Review', icon: CheckSquare, description: 'Review all action items from the last meeting. Are they DONE or NOT DONE? Unfinished items move to the Issues List.' },
+        { time: '60 min', title: 'Identify, Discuss, Solve (IDS™)', icon: Zap, description: 'The heart of the meeting. Identify the 3 most important Issues from the list, Discuss the root cause, and Solve with new To-Do action items.' },
+        { time: '5 min', title: 'Conclude & Rate', icon: Clock, description: 'Recap new To-Dos, confirm the next meeting date/time, and rate the meeting on a 1–10 scale.' },
+    ];
+
+    return (
+        <div className="p-4 sm:p-6 max-w-xl mx-auto space-y-4">
+            <h1 className="text-2xl font-bold text-gray-900">Weekly Family Level 10 Meeting</h1>
+            <p className="text-gray-500 text-sm">
+                The pulse of your Family OS. Hold this meeting at the same time every week to solve problems and stay aligned. (Total: 90 minutes)
+            </p>
+
+            <div className="space-y-4">
+                {agenda.map((item, index) => (
+                    <Card key={index} className="flex items-start">
+                        <div className="flex-shrink-0 w-12 text-center mr-4 pt-1">
+                            <div className="text-xl font-extrabold text-indigo-600">{item.time.split(' ')[0]}</div>
+                            <div className="text-xs text-indigo-400">{item.time.split(' ')[1]}</div>
+                        </div>
+                        <div className="flex-1">
+                            <h3 className="font-bold text-gray-800 flex items-center">
+                                <item.icon className="w-4 h-4 mr-2 text-indigo-500" />
+                                {item.title}
+                            </h3>
+                            <p className="text-sm text-gray-600 mt-1">{item.description}</p>
+                        </div>
+                    </Card>
+                ))}
+            </div>
+
+            <p className="text-xs text-center text-gray-400 pt-4">
+                Reminder: Start on time, end on time. Stick to the agenda!
+            </p>
+        </div>
+    );
+};
+
+// --- UTILITIES TAB COMPONENTS ---
+
+// 1. Calendar Mock
+const CalendarView = () => {
+    const mockEvents = [
+        { id: 1, title: 'Soccer Practice', time: 'Mon, 5:00 PM', user: 'Sam' },
+        { id: 2, title: 'Chris & Pat Date Night', time: 'Fri, 7:00 PM', user: 'Adults' },
+        { id: 3, title: 'Family L10 Meeting', time: 'Sun, 4:00 PM', user: 'All' },
+        { id: 4, title: 'Library Book Due', time: 'Wed, 10:00 AM', user: 'Alex' },
+    ];
+    return (
+        <Card title="Shared Calendar" icon={Calendar} color="text-pink-600" className="mb-6">
+            <div className="space-y-3">
+                {mockEvents.map(event => (
+                    <div key={event.id} className="flex justify-between items-center text-sm p-2 bg-pink-50 rounded-lg">
+                        <div className="flex-1">
+                            <p className="font-medium text-gray-800">{event.title}</p>
+                            <p className="text-xs text-gray-500">{event.time}</p>
+                        </div>
+                        <span className="px-2 py-0.5 text-xs font-semibold rounded-full bg-pink-100 text-pink-800">{event.user}</span>
+                    </div>
+                ))}
+            </div>
+            <p className="text-xs text-gray-400 mt-4">Syncs all family activities in one place.</p>
+        </Card>
+    );
+};
+
+// 2. Chat Mock
+const ChatView = ({ data }) => {
+    return (
+        <Card title="Family Chat (Comms)" icon={MessageSquare} color="text-sky-600" className="mb-6">
+            <div className="h-48 overflow-y-auto space-y-3 p-2 bg-gray-50 rounded-lg">
+                {data.chatHistory.map((msg, index) => (
+                    <div key={index} className={`flex ${msg.user === 'Chris' ? 'justify-end' : 'justify-start'}`}>
+                        <div className={`max-w-[75%] p-2 rounded-xl text-sm shadow-md ${msg.user === 'Chris' ? 'bg-sky-500 text-white rounded-br-none' : 'bg-white text-gray-800 rounded-tl-none border'}`}>
+                            <span className="font-bold text-xs block mb-0.5">{msg.user} <span className={`text-[10px] ${msg.user === 'Chris' ? 'text-sky-200' : 'text-gray-400'}`}>{msg.time}</span></span>
+                            {msg.message}
+                        </div>
+                    </div>
+                ))}
+            </div>
+            <div className="mt-3 flex">
+                <input type="text" placeholder="Type a message..." className="flex-1 p-2 border border-gray-300 rounded-l-lg text-sm focus:ring-sky-500 focus:border-sky-500" />
+                <button className="p-2 bg-sky-600 text-white rounded-r-lg hover:bg-sky-700 transition">Send</button>
+            </div>
+        </Card>
+    );
+};
+
+// 3. Location Mock
+const LocationView = ({ userId }) => (
+    <Card title="Location Tracker (Mock)" icon={MapPin} color="text-lime-600">
+        <div className="space-y-3">
+            <div className="flex items-center justify-between p-3 bg-lime-50 rounded-lg">
+                <div className="flex items-center">
+                    <MapPin className="w-5 h-5 mr-3 text-lime-600" />
+                    <span className="font-semibold text-sm">Adult 1 (Chris)</span>
+                </div>
+                <span className="text-sm text-lime-800">At Home</span>
+            </div>
+            <div className="flex items-center justify-between p-3 bg-lime-50 rounded-lg">
+                <div className="flex items-center">
+                    <MapPin className="w-5 h-5 mr-3 text-lime-600" />
+                    <span className="font-semibold text-sm">Child B (Sam)</span>
+                </div>
+                <span className="text-sm text-lime-800">Soccer Field</span>
+            </div>
+            <div className="text-center p-2 bg-gray-100 rounded-lg text-xs text-gray-500">
+                Current User ID (for collaboration): <span className="font-mono text-xs text-gray-700 break-all">{userId}</span>
+            </div>
+        </div>
+        <p className="text-xs text-gray-400 mt-4">Simulated real-time location. Safety and coordination at a glance.</p>
+    </Card>
+);
+
+// --- IDS GENERATOR MODAL ---
+
+const IDSModal = ({ 
+    issue, 
+    generatedTodos, 
+    isGenerating, 
+    error, 
+    onClose, 
+    onCommit, 
+    onResetGeneration 
+}) => {
+    return (
+        <div className="fixed inset-0 z-50 bg-black bg-opacity-50 flex items-center justify-center p-4">
+            <Card className="max-w-md w-full relative">
+                <button 
+                    onClick={onClose} 
+                    className="absolute top-3 right-3 p-1 rounded-full text-gray-500 hover:bg-gray-100"
+                >
+                    <X className="w-5 h-5" />
+                </button>
+                
+                <h2 className="text-xl font-bold text-red-600 flex items-center mb-4">
+                    <Zap className="w-5 h-5 mr-2" />
+                    IDS Action Plan
+                </h2>
+                <p className="mb-4 text-sm font-medium text-gray-700">Issue to Solve: <span className="italic font-normal">{issue.issue}</span></p>
+
+                {isGenerating && (
+                    <div className="flex flex-col items-center justify-center p-6 bg-purple-50 rounded-lg">
+                        <svg className="animate-spin h-6 w-6 text-purple-600" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                            <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                            <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                        </svg>
+                        <p className="mt-3 text-sm font-medium text-purple-700">Generating solution steps with Gemini...</p>
+                    </div>
+                )}
+
+                {error && (
+                    <div className="p-4 bg-red-100 text-red-800 rounded-lg text-sm mb-4">
+                        <p className="font-bold">Error:</p>
+                        <p className='break-words'>{error}</p>
+                        <button onClick={onResetGeneration} className='mt-2 text-red-600 underline text-xs'>Try Again</button>
+                    </div>
+                )}
+
+                {generatedTodos.length > 0 && (
+                    <div>
+                        <h3 className="font-semibold text-gray-800 mb-2">Generated Action Items:</h3>
+                        <ul className="space-y-2 mb-4">
+                            {generatedTodos.map((todo, index) => (
+                                <li key={index} className="p-3 bg-white border border-gray-200 rounded-lg text-sm">
+                                    <p className="font-medium text-gray-900">{index + 1}. {todo.task}</p>
+                                    <p className="text-xs text-gray-500 mt-1">Owner: {todo.owner}</p>
+                                </li>
+                            ))}
+                        </ul>
+                        <button
+                            onClick={onCommit}
+                            className="w-full py-2 bg-indigo-600 text-white font-semibold rounded-lg hover:bg-indigo-700 transition duration-150"
+                        >
+                            Commit {generatedTodos.length} To-Dos
+                        </button>
+                    </div>
+                )}
+            </Card>
+        </div>
+    );
+};
+
+
+// --- MAIN APP COMPONENT ---
+
+const App = () => {
+    const [activeTab, setActiveTab] = useState('Dashboard');
+    const [data, setData] = useState(initialFamilyData);
+    const [db, setDb] = useState(null);
+    const [auth, setAuth] = useState(null);
+    const [isAuthReady, setIsAuthReady] = useState(false);
+    const [userId, setUserId] = useState(null);
+    const [isMenuOpen, setIsMenuOpen] = useState(false);
+    const [loadingMessage, setLoadingMessage] = useState("Initializing Family OS...");
+    
+    // IDS Generation State
+    const [showIDSModal, setShowIDSModal] = useState(false);
+    const [isGeneratingIDS, setIsGeneratingIDS] = useState(false);
+    const [idsError, setIdsError] = useState(null);
+    const [selectedIssue, setSelectedIssue] = useState(null);
+    const [generatedTodos, setGeneratedTodos] = useState([]);
+
+    // Check for demo mode URL parameter
+    const isDemoMode = useMemo(() => {
+        if (typeof window === 'undefined') return false; // Server-side check
+        const params = new URLSearchParams(window.location.search);
+        return params.get('demo') === 'true';
+    }, []);
+
+    const dataPathSuffix = isDemoMode ? 'family_os_data_demo' : 'family_os_data';
+    
+    const publicDataPath = useMemo(() => `/artifacts/${appId}/public/data/${dataPathSuffix}`, [appId, dataPathSuffix]);
+    const docRef = useMemo(() => db ? doc(db, publicDataPath, 'family_data') : null, [db, publicDataPath]);
+
+    // 1. FIREBASE INITIALIZATION AND AUTHENTICATION
+    useEffect(() => {
+        if (!firebaseConfig) {
+            setLoadingMessage("Firebase config missing. Cannot connect to database.");
+            return;
+        }
+        
+        try {
+            const app = initializeApp(firebaseConfig);
+            const firestore = getFirestore(app);
+            const authInstance = getAuth(app);
+            
+            setDb(firestore);
+            setAuth(authInstance);
+
+            // Handle Authentication State
+            const unsubscribe = onAuthStateChanged(authInstance, async (user) => {
+                if (user) {
+                    setUserId(user.uid);
+                    setIsAuthReady(true);
+                    setLoadingMessage("Authenticated. Loading data...");
+                } else {
+                    // Sign in using custom token or anonymously
+                    try {
+                        if (initialAuthToken) {
+                            await signInWithCustomToken(authInstance, initialAuthToken);
+                        } else {
+                            await signInAnonymously(authInstance);
+                        }
+                    } catch (error) {
+                        console.error("Firebase Auth Error:", error);
+                        setLoadingMessage(`Authentication failed: ${error.message}`);
+                        // Fallback: If auth fails, still allow UI rendering with default data
+                        setIsAuthReady(true); 
+                    }
+                }
+            });
+
+            return () => unsubscribe();
+        } catch (error) {
+            console.error("Firebase Initialization Error:", error);
+            setLoadingMessage(`Initialization failed: ${error.message}`);
+        }
+    }, [firebaseConfig, initialAuthToken]);
+
+
+    // 2. REAL-TIME DATA FETCHING (onSnapshot)
+    useEffect(() => {
+        if (!isAuthReady || !docRef) return;
+
+        const unsubscribe = onSnapshot(docRef, 
+            (docSnapshot) => {
+                if (docSnapshot.exists()) {
+                    // Data loaded successfully from Firestore
+                    const fetchedData = docSnapshot.data();
+                    setData(prevData => ({ ...prevData, ...fetchedData }));
+                    setLoadingMessage(null);
+                } else {
+                    // Document does not exist, initialize it with default data
+                    setDoc(docRef, initialFamilyData, { merge: true })
+                        .then(() => setLoadingMessage("Initial data set successfully."))
+                        .catch(e => console.error("Error writing initial document:", e));
+                }
+            },
+            (error) => {
+                console.error("Firestore Snapshot Error:", error);
+                // Continue using current state if snapshot fails
+            }
+        );
+
+        // Clean up the listener on component unmount
+        return () => unsubscribe();
+    }, [isAuthReady, docRef]);
+
+    // 3. DATA UPDATE FUNCTIONS
+
+    // Generic function to update the Firestore document
+    const updateFamilyData = useCallback(async (updates) => {
+        if (!docRef) return;
+        try {
+            await updateDoc(docRef, updates);
+        } catch (e) {
+            console.error("Error updating document:", e);
+        }
+    }, [docRef]);
+
+    const handleUpdateTodo = useCallback((id, done) => {
+        const newTodos = data.todos.map(t => 
+            t.id === id ? { ...t, done } : t
+        );
+        updateFamilyData({ todos: newTodos });
+    }, [data.todos, updateFamilyData]);
+
+    const handleUpdateIssue = useCallback((id, status) => {
+        const newIssues = data.issues.map(i => 
+            i.id === id ? { ...i, status } : i
+        );
+        updateFamilyData({ issues: newIssues });
+    }, [data.issues, updateFamilyData]);
+
+    // 4. GEMINI INTEGRATION FUNCTIONS
+
+    const handleGenerateIDS = useCallback(async (issue) => {
+        setSelectedIssue(issue);
+        setGeneratedTodos([]);
+        setIdsError(null);
+        setShowIDSModal(true);
+        setIsGeneratingIDS(true);
+
+        try {
+            const newTodos = await callGeminiIDSPlanner(issue.issue, issue.owner);
+            if (Array.isArray(newTodos)) {
+                setGeneratedTodos(newTodos);
+            } else {
+                setIdsError("Generation failed: The API returned an unexpected structure.");
+            }
+        } catch (e) {
+            setIdsError(e.message);
+        } finally {
+            setIsGeneratingIDS(false);
+        }
+    }, []);
+
+    const handleCommitTodos = useCallback(() => {
+        if (!selectedIssue || generatedTodos.length === 0) return;
+
+        const newTodoItems = generatedTodos.map(t => ({
+            id: `t-${Date.now()}-${Math.random().toString(36).substring(2, 9)}`,
+            task: t.task,
+            owner: t.owner,
+            done: false,
+            generatedFrom: selectedIssue.id,
+            due: 'Next 7 Days', // Standard EOS To-Do timeframe
+        }));
+
+        const updatedTodos = [...data.todos, ...newTodoItems];
+        
+        // Optionally, mark the original issue as 'Solving' or 'Solved'
+        const updatedIssues = data.issues.map(i => 
+            i.id === selectedIssue.id ? { ...i, status: 'In Progress' } : i
+        );
+
+        updateFamilyData({ 
+            todos: updatedTodos,
+            issues: updatedIssues
+        }).then(() => {
+            setShowIDSModal(false);
+            setGeneratedTodos([]);
+            setSelectedIssue(null);
+            setActiveTab('Utilities'); // Switch to To-Do List tab to show new items
+        });
+
+    }, [selectedIssue, generatedTodos, data.todos, data.issues, updateFamilyData]);
+    
+    const handleCloseIDSModal = useCallback(() => {
+        setShowIDSModal(false);
+        setGeneratedTodos([]);
+        setSelectedIssue(null);
+        setIdsError(null);
+        setIsGeneratingIDS(false);
+    }, []);
+    
+    const handleResetGeneration = useCallback(() => {
+        setIdsError(null);
+        setGeneratedTodos([]);
+        if (selectedIssue) {
+            handleGenerateIDS(selectedIssue);
+        }
+    }, [selectedIssue, handleGenerateIDS]);
+
+
+    // --- RENDERING LOGIC ---
+
+    const renderContent = () => {
+        if (loadingMessage) {
+            return (
+                <div className="flex flex-col items-center justify-center h-full min-h-[400px] text-gray-500">
+                    <svg className="animate-spin -ml-1 mr-3 h-8 w-8 text-indigo-500" xmlns="http://www.w3.org/2000/svg" fill="none" viewBox="0 0 24 24">
+                        <circle className="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" strokeWidth="4"></circle>
+                        <path className="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8V0C5.373 0 0 5.373 0 12h4zm2 5.291A7.962 7.962 0 014 12H0c0 3.042 1.135 5.824 3 7.938l3-2.647z"></path>
+                    </svg>
+                    <p className="mt-4 font-medium">{loadingMessage}</p>
+                    {userId && <p className="text-xs mt-2 break-all">User ID: {userId}</p>}
+                </div>
+            );
+        }
+
+        switch (activeTab) {
+            case 'Dashboard':
+                return (
+                    <div className="p-4 sm:p-6 max-w-xl mx-auto space-y-6 pb-20">
+                        <VisionAndGoals data={data} />
+                        <FamilyRoles data={data} />
+                        <Scorecard data={data} />
+                        <IssuesList 
+                            data={data} 
+                            handleUpdateIssue={handleUpdateIssue} 
+                            handleGenerateIDS={handleGenerateIDS} 
+                        />
+                    </div>
+                );
+            case 'L10 Meeting':
+                return <L10Meeting data={data} />;
+            case 'Utilities':
+                return (
+                    <div className="p-4 sm:p-6 max-w-xl mx-auto space-y-6 pb-20">
+                        <ToDoList data={data} handleUpdateTodo={handleUpdateTodo} />
+                        <CalendarView />
+                        <ChatView data={data} />
+                        <LocationView userId={userId} />
+                    </div>
+                );
+            default:
+                return null;
+        }
+    };
+
+    const navItems = [
+        { name: 'Dashboard', icon: Home },
+        { name: 'L10 Meeting', icon: Clock },
+        { name: 'Utilities', icon: List },
+    ];
+
+    const currentTitle = navItems.find(item => item.name === activeTab)?.name || 'Family OS';
+
+    return (
+        <div className="min-h-screen bg-gray-50 flex flex-col font-sans">
+            {/* Header */}
+            <header className="bg-white sticky top-0 z-10 shadow-md">
+                <div className="max-w-xl mx-auto flex items-center justify-between p-4">
+                    <h1 className="text-xl font-extrabold text-indigo-700 flex items-center">
+                        <Target className="w-6 h-6 mr-2 text-indigo-500" />
+                        {currentTitle}
+                    </h1>
+                    {isDemoMode && (
+                        <span className="text-xs font-bold px-3 py-1 bg-yellow-200 text-yellow-800 rounded-full tracking-wider">
+                            DEMO MODE
+                        </span>
+                    )}
+                    <button className="sm:hidden p-2 text-indigo-600" onClick={() => setIsMenuOpen(true)}>
+                        <Menu className="w-6 h-6" />
+                    </button>
+                </div>
+            </header>
+
+            {/* Mobile Menu Overlay */}
+            {isMenuOpen && (
+                <div className="fixed inset-0 z-20 bg-black bg-opacity-50 sm:hidden">
+                    <div className="absolute right-0 top-0 w-64 h-full bg-white shadow-xl p-4">
+                        <div className="flex justify-end">
+                            <button onClick={() => setIsMenuOpen(false)} className="p-2 text-gray-500">
+                                <X className="w-6 h-6" />
+                            </button>
+                        </div>
+                        <nav className="mt-4 space-y-2">
+                            {navItems.map((item) => (
+                                <button
+                                    key={item.name}
+                                    className={`flex items-center w-full px-4 py-2 rounded-lg transition ${activeTab === item.name ? 'bg-indigo-100 text-indigo-700 font-bold' : 'text-gray-600 hover:bg-gray-100'}`}
+                                    onClick={() => {
+                                        setActiveTab(item.name);
+                                        setIsMenuOpen(false);
+                                    }}
+                                >
+                                    <item.icon className="w-5 h-5 mr-3" />
+                                    {item.name}
+                                </button>
+                            ))}
+                        </nav>
+                    </div>
+                </div>
+            )}
+
+            {/* Main Content Area */}
+            <main className="flex-grow overflow-y-auto">
+                {renderContent()}
+            </main>
+
+            {/* IDS Modal */}
+            {showIDSModal && selectedIssue && (
+                <IDSModal
+                    issue={selectedIssue}
+                    generatedTodos={generatedTodos}
+                    isGenerating={isGeneratingIDS}
+                    error={idsError}
+                    onClose={handleCloseIDSModal}
+                    onCommit={handleCommitTodos}
+                    onResetGeneration={handleResetGeneration}
+                />
+            )}
+
+            {/* Bottom Navigation (Mobile/Tablet) */}
+            <nav className="fixed bottom-0 left-0 right-0 bg-white border-t border-gray-200 shadow-2xl sm:hidden z-10">
+                <div className="flex justify-around">
+                    {navItems.map((item) => (
+                        <button
+                            key={item.name}
+                            className={`flex flex-col items-center p-3 transition-colors ${activeTab === item.name ? 'text-indigo-600 font-bold' : 'text-gray-500 hover:text-indigo-400'}`}
+                            onClick={() => setActiveTab(item.name)}
+                        >
+                            <item.icon className="w-6 h-6" />
+                            <span className="text-xs mt-1">{item.name}</span>
+                        </button>
+                    ))}
+                </div>
+            </nav>
+        </div>
+    );
+};
+
+export default App;
